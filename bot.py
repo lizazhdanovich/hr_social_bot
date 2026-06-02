@@ -1,12 +1,12 @@
 import asyncio
 import sqlite3
 import uuid
+import statistics
 from datetime import datetime
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, FSInputFile
 import pandas as pd
-import matplotlib.pyplot as plt
 
 TOKEN = "8701243822:AAHZngWbPtqGRZ8Xod6gjk7pjux4C5BKD0o"
 ADMIN_IDS = [977427589]
@@ -36,16 +36,12 @@ CREATE TABLE IF NOT EXISTS poll_status (
 """)
 conn.commit()
 
-# Включаем опрос по умолчанию
 cursor.execute("SELECT * FROM poll_status")
 if not cursor.fetchone():
     cursor.execute("INSERT INTO poll_status (is_active, start_date) VALUES (1, ?)", (datetime.now().isoformat(),))
     conn.commit()
 
 # ================= ВОПРОСЫ =================
-# Формат: (номер, текст_вопроса, шкала, категория)
-# категория: common, specialist, manager
-# шкала: 1_5 или 0_10
 QUESTIONS = [
     (1, "Как вы оцениваете организацию вашего рабочего процесса?", "1_5", "common"),
     (2, "Своевременно ли вы получаете необходимую информацию?", "1_5", "common"),
@@ -191,6 +187,15 @@ async def handle_answer(message: types.Message):
 def is_admin(uid):
     return uid in ADMIN_IDS
 
+@dp.message(Command("endpoll"))
+async def endpoll_cmd(message: types.Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
+    cursor.execute("UPDATE poll_status SET is_active=0")
+    conn.commit()
+    await message.answer("⏹️ Опрос завершён. Сотрудники больше не могут отвечать.")
+
 @dp.message(Command("status"))
 async def status_cmd(message: types.Message):
     if not is_admin(message.from_user.id):
@@ -211,7 +216,6 @@ async def results_cmd(message: types.Message):
         await message.answer("⛔ Нет доступа к этой команде.")
         return
     
-    # Получаем средние оценки отдельно для специалистов и руководителей
     cursor.execute("""
         SELECT role, question_id, question_text, AVG(score) 
         FROM responses 
@@ -225,7 +229,6 @@ async def results_cmd(message: types.Message):
         await message.answer("📭 Нет данных для отображения. Пройдите опрос сначала.")
         return
     
-    # Разделяем на специалистов и руководителей
     specialist_scores = []
     manager_scores = []
     
@@ -235,18 +238,15 @@ async def results_cmd(message: types.Message):
         else:
             manager_scores.append((row[1], row[2], row[3]))
     
-    # Формируем красивый отчёт
     report = "📊 **РЕЗУЛЬТАТЫ ОПРОСА**\n\n"
     report += f"📅 Дата формирования: {datetime.now().strftime('%d.%m.%Y %H:%M')}\n"
     report += "━" * 30 + "\n\n"
     
-    # Специалисты
     report += "👩‍💻 **СПЕЦИАЛИСТЫ**\n"
     report += "─" * 25 + "\n"
     if specialist_scores:
         total = 0
         for q_id, q_text, score in specialist_scores:
-            # Ограничиваем длину текста вопроса
             short_text = q_text[:45] + "..." if len(q_text) > 45 else q_text
             report += f"📌 {short_text}\n"
             report += f"   ➤ Средняя оценка: **{score:.2f}** / 5\n\n"
@@ -258,7 +258,6 @@ async def results_cmd(message: types.Message):
     
     report += "\n" + "━" * 30 + "\n\n"
     
-    # Руководители
     report += "👔 **РУКОВОДИТЕЛИ**\n"
     report += "─" * 25 + "\n"
     if manager_scores:
@@ -275,7 +274,6 @@ async def results_cmd(message: types.Message):
     
     report += "\n" + "━" * 30 + "\n\n"
     
-    # Сравнение
     if specialist_scores and manager_scores:
         s_avg = sum(s[2] for s in specialist_scores) / len(specialist_scores)
         m_avg = sum(m[2] for m in manager_scores) / len(manager_scores)
@@ -298,16 +296,118 @@ async def report_cmd(message: types.Message):
     if not is_admin(message.from_user.id):
         return
     
-    await message.answer("📊 Формирую подробный отчёт с рекомендациями... Подождите 5–10 секунд.")
+    await message.answer("📊 Формирую подробный отчёт... Подождите.")
     
-    # 1. Получаем все ответы
     df_full = pd.read_sql_query("SELECT session_id, role, question_id, question_text, score FROM responses WHERE score IS NOT NULL", conn)
     
     if df_full.empty:
         await message.answer("Нет данных для отчёта.")
         return
     
-    # 2. Определяем соответствие вопросов индексам
+    # ================= ЛИСТ 1: ВСЕ ОТВЕТЫ =================
+    total_users = df_full["session_id"].nunique()
+    managers = df_full[df_full["role"] == "manager"]["session_id"].nunique()
+    specialists = df_full[df_full["role"] == "specialist"]["session_id"].nunique()
+    
+    stats_lines = pd.DataFrame([
+        ["Статистика опроса", ""],
+        ["Всего участников", total_users],
+        ["Руководители", managers],
+        ["Специалисты", specialists],
+        ["", ""]
+    ])
+    
+    df_all_answers = df_full[["session_id", "role", "question_text", "score"]].copy()
+    df_all_answers.rename(columns={
+        "session_id": "ID сессии",
+        "role": "Роль",
+        "question_text": "Вопрос",
+        "score": "Оценка"
+    }, inplace=True)
+    
+    # ================= ЛИСТ 2: СТАТИСТИКА ОПРОСА =================
+    role_score_dist = df_full.groupby(["role", "score"]).size().unstack(fill_value=0)
+    
+    stats_rows = []
+    stats_rows.append(["Показатель", "Значение"])
+    stats_rows.append(["Всего участников", total_users])
+    stats_rows.append(["Руководители", managers])
+    stats_rows.append(["Специалисты", specialists])
+    stats_rows.append(["", ""])
+    stats_rows.append(["Распределение оценок:", ""])
+    
+    for role in ["manager", "specialist"]:
+        role_name = "Руководители" if role == "manager" else "Специалисты"
+        for score in range(1, 6):
+            count = role_score_dist.loc[role, score] if score in role_score_dist.columns else 0
+            stats_rows.append([f"{role_name} — оценка {score}", count])
+    
+    df_stats = pd.DataFrame(stats_rows)
+    
+    # ================= ЛИСТ 3: РАСШИРЕННАЯ СТАТИСТИКА =================
+    all_scores = df_full["score"].tolist()
+    managers_scores = df_full[df_full["role"] == "manager"]["score"].tolist()
+    specialists_scores = df_full[df_full["role"] == "specialist"]["score"].tolist()
+    total_employees = 477
+    
+    def calc_stats(scores, role_name_for_sessions, df):
+        if not scores:
+            return {"n": 0, "total_responses": 0, "mean": 0, "median": 0, "mode": 0, "stdev": 0,
+                    "pos_pct": 0, "neg_pct": 0, "neutral_pct": 0, "share_pct": 0}
+        n = len(scores)
+        mean = round(statistics.mean(scores), 2)
+        median = round(statistics.median(scores), 2)
+        try:
+            mode = statistics.mode(scores)
+        except:
+            mode = scores[0] if scores else 0
+        stdev = round(statistics.stdev(scores), 2) if len(scores) > 1 else 0
+        pos = sum(1 for s in scores if s >= 4)
+        neg = sum(1 for s in scores if s <= 2)
+        neutral = sum(1 for s in scores if s == 3)
+        pos_pct = round((pos / n) * 100, 1) if n else 0
+        neg_pct = round((neg / n) * 100, 1) if n else 0
+        neutral_pct = round((neutral / n) * 100, 1) if n else 0
+        sessions = df[df["role"] == role_name_for_sessions]["session_id"].nunique()
+        share_pct = round((sessions / total_employees) * 100, 1) if total_employees else 0
+        return {"n": sessions, "total_responses": n, "mean": mean, "median": median, "mode": mode,
+                "stdev": stdev, "pos_pct": pos_pct, "neg_pct": neg_pct, "neutral_pct": neutral_pct, "share_pct": share_pct}
+    
+    man_stats = calc_stats(managers_scores, "manager", df_full)
+    spec_stats = calc_stats(specialists_scores, "specialist", df_full)
+    
+    total_responses = len(all_scores)
+    total_mean = round(statistics.mean(all_scores), 2) if all_scores else 0
+    total_median = round(statistics.median(all_scores), 2) if all_scores else 0
+    try:
+        total_mode = statistics.mode(all_scores) if all_scores else 0
+    except:
+        total_mode = all_scores[0] if all_scores else 0
+    total_stdev = round(statistics.stdev(all_scores), 2) if len(all_scores) > 1 else 0
+    total_pos = sum(1 for s in all_scores if s >= 4)
+    total_neg = sum(1 for s in all_scores if s <= 2)
+    total_neutral = sum(1 for s in all_scores if s == 3)
+    total_pos_pct = round((total_pos / total_responses) * 100, 1) if total_responses else 0
+    total_neg_pct = round((total_neg / total_responses) * 100, 1) if total_responses else 0
+    total_neutral_pct = round((total_neutral / total_responses) * 100, 1) if total_responses else 0
+    total_share_pct = round((total_users / total_employees) * 100, 1) if total_employees else 0
+    
+    extended_rows = [
+        ["Показатель", "Руководители", "Специалисты", "Всего"],
+        ["Количество участников", man_stats["n"], spec_stats["n"], total_users],
+        ["Всего ответов", man_stats["total_responses"], spec_stats["total_responses"], total_responses],
+        ["Средняя оценка", man_stats["mean"], spec_stats["mean"], total_mean],
+        ["Медиана", man_stats["median"], spec_stats["median"], total_median],
+        ["Мода (самая частая оценка)", man_stats["mode"], spec_stats["mode"], total_mode],
+        ["Стандартное отклонение", man_stats["stdev"], spec_stats["stdev"], total_stdev],
+        ["Положительные оценки (4–5), %", f"{man_stats['pos_pct']}%", f"{spec_stats['pos_pct']}%", f"{total_pos_pct}%"],
+        ["Отрицательные оценки (1–2), %", f"{man_stats['neg_pct']}%", f"{spec_stats['neg_pct']}%", f"{total_neg_pct}%"],
+        ["Нейтральные оценки (3), %", f"{man_stats['neutral_pct']}%", f"{spec_stats['neutral_pct']}%", f"{total_neutral_pct}%"],
+        ["Доля от штата (477 чел.), %", f"{man_stats['share_pct']}%", f"{spec_stats['share_pct']}%", f"{total_share_pct}%"],
+    ]
+    df_extended = pd.DataFrame(extended_rows[1:], columns=extended_rows[0])
+    
+    # ================= ЛИСТ 4: ИНДЕКСЫ =================
     index_mapping = {
         1: "ESI", 2: "ESI", 3: "TCI", 4: "WEI", 5: "ESI", 6: "ESI",
         7: "eNPS", 8: "CSEI", 9: "TCI", 10: "PDI", 11: "TCI", 12: "WEI",
@@ -315,35 +415,78 @@ async def report_cmd(message: types.Message):
         18: "PDI", 19: "PDI", 20: "TCI", 21: "TCI", 22: "TCI",
         23: "TCI", 24: "TCI", 25: "TCI", 26: "TCI"
     }
-    
     df_full["index_type"] = df_full["question_id"].map(index_mapping)
     
-    # 3. Функция интерпретации индекса
-    def interpret_index(index_name, value):
-        if index_name == "eNPS":
-            if value >= 50:
-                return "Отличный уровень лояльности (eNPS ≥ 50)"
-            elif value >= 30:
-                return "Хороший уровень лояльности (eNPS 30–49)"
-            elif value >= 10:
-                return "Средний уровень лояльности (eNPS 10–29)"
-            elif value >= 0:
-                return "Низкий уровень лояльности (eNPS 0–9)"
-            else:
-                return "Критический уровень лояльности (eNPS < 0)"
+    def interpret_index(idx, val):
+        if idx == "eNPS":
+            if val >= 50: return "Отличный"
+            if val >= 30: return "Хороший"
+            if val >= 10: return "Средний"
+            if val >= 0: return "Низкий"
+            return "Критический"
         else:
-            if value >= 4.5:
-                return "Очень высокий показатель (4.5–5.0)"
-            elif value >= 4.0:
-                return "Высокий показатель (4.0–4.49)"
-            elif value >= 3.0:
-                return "Средний показатель (3.0–3.99)"
-            elif value >= 2.0:
-                return "Низкий показатель (2.0–2.99)"
-            else:
-                return "Критический показатель (1.0–1.99)"
+            if val >= 4.5: return "Очень высокий"
+            if val >= 4.0: return "Высокий"
+            if val >= 3.0: return "Средний"
+            if val >= 2.0: return "Низкий"
+            return "Критический"
     
-    # 4. Функция рекомендаций для индекса
+    managers_data = {}
+    specialists_data = {}
+    
+    for role, store in [("manager", managers_data), ("specialist", specialists_data)]:
+        role_df = df_full[df_full["role"] == role]
+        if role_df.empty:
+            continue
+        store["total_avg"] = round(role_df["score"].mean(), 2)
+        for idx in ["ESI", "eNPS", "WEI", "TCI", "PDI", "CSEI"]:
+            idx_df = role_df[role_df["index_type"] == idx]
+            if idx_df.empty:
+                store[idx] = None
+            elif idx == "eNPS":
+                scores = idx_df["score"]
+                promoters = (scores >= 9).sum()
+                detractors = (scores <= 6).sum()
+                total = len(scores)
+                store[idx] = round(((promoters - detractors) / total) * 100, 2) if total > 0 else 0
+            else:
+                store[idx] = round(idx_df["score"].mean(), 2)
+    
+    indices_list = ["Общий индекс", "ESI", "eNPS", "WEI", "TCI", "PDI", "CSEI"]
+    vertical_rows = []
+    for idx in indices_list:
+        row = {"Индекс": idx}
+        for role_name, data in [("Руководители", managers_data), ("Специалисты", specialists_data)]:
+            if idx == "Общий индекс":
+                val = data.get("total_avg", "—")
+                row[f"{role_name} (значение)"] = val
+                row[f"{role_name} (интерпретация)"] = interpret_index("ESI", val if val != "—" else 0)
+            elif idx == "eNPS":
+                val = data.get(idx, "—")
+                row[f"{role_name} (значение)"] = f"{val}%" if val != "—" else "—"
+                row[f"{role_name} (интерпретация)"] = interpret_index("eNPS", val if val != "—" else 0)
+            else:
+                val = data.get(idx, "—")
+                row[f"{role_name} (значение)"] = val
+                row[f"{role_name} (интерпретация)"] = interpret_index(idx, val if val != "—" else 0)
+        vertical_rows.append(row)
+    df_indices = pd.DataFrame(vertical_rows)
+    
+    # ================= ЛИСТ 5: РЕКОМЕНДАЦИИ (ПОЛНЫЕ) =================
+    def interpret_index_full(index_name, value):
+        if index_name == "eNPS":
+            if value >= 50: return "🔥 Отличный уровень лояльности (eNPS ≥ 50)"
+            if value >= 30: return "👍 Хороший уровень лояльности (eNPS 30–49)"
+            if value >= 10: return "😐 Средний уровень лояльности (eNPS 10–29)"
+            if value >= 0: return "⚠️ Низкий уровень лояльности (eNPS 0–9)"
+            return "🔴 Критический уровень лояльности (eNPS < 0)"
+        else:
+            if value >= 4.5: return "🔥 Очень высокий показатель (4.5–5.0)"
+            if value >= 4.0: return "👍 Высокий показатель (4.0–4.49)"
+            if value >= 3.0: return "😐 Средний показатель (3.0–3.99)"
+            if value >= 2.0: return "⚠️ Низкий показатель (2.0–2.99)"
+            return "🔴 Критический показатель (1.0–1.99)"
+    
     def get_recommendation(index_name, value, role_name):
         recommendations = {
             "ESI": {
@@ -377,7 +520,6 @@ async def report_cmd(message: types.Message):
                 "low": "🔴 Создать программу социальной активности с нуля. Начать с малых инициатив."
             }
         }
-        
         if index_name == "eNPS":
             if value >= 30:
                 level = "high"
@@ -392,178 +534,57 @@ async def report_cmd(message: types.Message):
                 level = "medium"
             else:
                 level = "low"
-        
-        return recommendations.get(index_name, {}).get(level, "Провести дополнительный анализ ситуации.")
+        return recommendations.get(index_name, {}).get(level, "Провести дополнительный анализ.")
     
-    # 5. Расчёт индексов отдельно для руководителей и специалистов
-    results = []
     recommendations_list = []
-    
     for role, role_name in [("manager", "Руководители"), ("specialist", "Специалисты")]:
         role_df = df_full[df_full["role"] == role]
         if role_df.empty:
             continue
-        
-        total_avg = round(role_df["score"].mean(), 2)
-        
-        index_values = {}
-        interpretations = {}
-        recs = {}
-        
         for index_type in ["ESI", "eNPS", "WEI", "TCI", "PDI", "CSEI"]:
             index_df = role_df[role_df["index_type"] == index_type]
-            if index_df.empty:
-                index_values[index_type] = None
-                interpretations[index_type] = "Нет данных"
-                recs[index_type] = "Недостаточно данных для рекомендаций."
-            else:
+            if not index_df.empty:
                 if index_type == "eNPS":
                     scores = index_df["score"]
-                    promoters = scores[scores >= 9].count()
-                    detractors = scores[scores <= 6].count()
-                    total_idx = scores.count()
-                    if total_idx > 0:
-                        enps = round(((promoters - detractors) / total_idx) * 100, 2)
-                        index_values[index_type] = enps
-                    else:
-                        index_values[index_type] = 0
+                    promoters = (scores >= 9).sum()
+                    detractors = (scores <= 6).sum()
+                    total = len(scores)
+                    value = round(((promoters - detractors) / total) * 100, 2) if total > 0 else 0
                 else:
-                    avg_score = round(index_df["score"].mean(), 2)
-                    index_values[index_type] = avg_score
-                
-                interpretations[index_type] = interpret_index(index_type, index_values[index_type])
-                recs[index_type] = get_recommendation(index_type, index_values[index_type], role_name)
-        
-        results.append({
-            "Роль": role_name,
-            "Общий индекс": total_avg,
-            "ESI (удовлетворённость работой)": index_values["ESI"],
-            "Интерпретация ESI": interpretations["ESI"],
-            "eNPS (лояльность, %)": index_values["eNPS"],
-            "Интерпретация eNPS": interpretations["eNPS"],
-            "WEI (рабочая среда)": index_values["WEI"],
-            "Интерпретация WEI": interpretations["WEI"],
-            "TCI (сплочённость)": index_values["TCI"],
-            "Интерпретация TCI": interpretations["TCI"],
-            "PDI (проф. развитие)": index_values["PDI"],
-            "Интерпретация PDI": interpretations["PDI"],
-            "CSEI (вовлечённость)": index_values["CSEI"],
-            "Интерпретация CSEI": interpretations["CSEI"],
-        })
-        
-        # Рекомендации для отдельного листа
-        for idx_name in ["ESI", "eNPS", "WEI", "TCI", "PDI", "CSEI"]:
-            if index_values[idx_name] is not None:
+                    value = round(index_df["score"].mean(), 2)
                 recommendations_list.append({
                     "Роль": role_name,
-                    "Индекс": idx_name,
-                    "Значение": index_values[idx_name],
-                    "Уровень": interpretations[idx_name],
-                    "Рекомендация": recs[idx_name]
+                    "Индекс": index_type,
+                    "Значение": value,
+                    "Уровень": interpret_index_full(index_type, value),
+                    "Рекомендация": get_recommendation(index_type, value, role_name)
                 })
+    df_recs = pd.DataFrame(recommendations_list)
     
-    # 6. Формируем Excel
+    # ================= ФОРМИРУЕМ EXCEL =================
     excel_file = f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-    
     with pd.ExcelWriter(excel_file, engine="openpyxl") as writer:
-        # Лист 1: все ответы
-        df_full.to_excel(writer, sheet_name="Все ответы", index=False)
-        
-        # Лист 2: индексы с интерпретацией
-        df_indices = pd.DataFrame(results)
-        df_indices.to_excel(writer, sheet_name="Индексы с выводами", index=False)
-        
-        # Лист 3: средние по вопросам
-        avg_by_question = df_full.groupby(["role", "question_id", "question_text"])["score"].mean().reset_index()
-        avg_by_question.rename(columns={"score": "средняя_оценка"}, inplace=True)
-        avg_by_question.to_excel(writer, sheet_name="Средние по вопросам", index=False)
-        
-        # Лист 4: рекомендации по улучшению
-        df_recs = pd.DataFrame(recommendations_list)
+        stats_lines.to_excel(writer, sheet_name="Все ответы", index=False, header=False, startrow=0)
+        df_all_answers.to_excel(writer, sheet_name="Все ответы", index=False, startrow=len(stats_lines) + 1)
+        df_stats.to_excel(writer, sheet_name="Статистика опроса", index=False, header=False)
+        df_extended.to_excel(writer, sheet_name="Расширенная статистика", index=False)
+        df_indices.to_excel(writer, sheet_name="Индексы (вертикально)", index=False)
         df_recs.to_excel(writer, sheet_name="Рекомендации", index=False)
     
-    # 7. Отправляем Excel
     from aiogram.types import FSInputFile
     document = FSInputFile(excel_file)
-    await message.answer_document(document, caption="📎 Полный отчёт с интерпретацией и рекомендациями")
-    
-    # 8. Строим и отправляем графики (для каждого индекса)
-    await message.answer("📊 Строю графики индексов...")
-    
-    for role, role_name in [("manager", "Руководители"), ("specialist", "Специалисты")]:
-        role_df = df_full[df_full["role"] == role]
-        if role_df.empty:
-            continue
-        
-        # Группируем по индексам
-        index_avg = role_df.groupby("index_type")["score"].mean().dropna()
-        index_avg = index_avg[index_avg.index != "eNPS"]  # eNPS отдельно из-за другой шкалы
-        index_avg = index_avg.sort_values()
-        
-        if index_avg.empty:
-            continue
-        
-        plt.figure(figsize=(10, max(5, len(index_avg) * 0.4)))
-        colors = ['#FFB6C1', '#FFC0CB', '#FF69B4', '#FF1493', '#DB7093', '#FFB6C1'][:len(index_avg)]
-        bars = plt.barh(index_avg.index, index_avg.values, color=colors)
-        
-        # Добавляем значения на столбцы
-        for bar, val in zip(bars, index_avg.values):
-            plt.text(val + 0.05, bar.get_y() + bar.get_height()/2, f'{val:.2f}', va='center')
-        
-        plt.xlabel("Средняя оценка (1–5)")
-        plt.title(f"Индексы социальной эффективности для {role_name}")
-        plt.xlim(0, 5)
-        plt.tight_layout()
-        
-        chart_file = f"{role}_indexes.png"
-        plt.savefig(chart_file)
-        plt.close()
-        
-        await message.answer_photo(open(chart_file, "rb"), caption=f"📊 Индексы для {role_name}")
-    
-    # 9. Отдельно строим eNPS
-    await message.answer("📊 Строю график eNPS (лояльность)...")
-    
-    enps_data = []
-    for role, role_name in [("manager", "Руководители"), ("specialist", "Специалисты")]:
-        role_df = df_full[df_full["role"] == role]
-        if role_df.empty:
-            continue
-        enps_df = role_df[role_df["index_type"] == "eNPS"]
-        if not enps_df.empty:
-            scores = enps_df["score"]
-            promoters = (scores >= 9).sum()
-            detractors = (scores <= 6).sum()
-            total = len(scores)
-            enps = round(((promoters - detractors) / total) * 100, 2) if total > 0 else 0
-            enps_data.append({"Роль": role_name, "eNPS": enps})
-    
-    if enps_data:
-        df_enps = pd.DataFrame(enps_data)
-        plt.figure(figsize=(8, 5))
-        colors_enps = ['#FF69B4', '#FFB6C1']
-        bars = plt.bar(df_enps["Роль"], df_enps["eNPS"], color=colors_enps)
-        for bar, val in zip(bars, df_enps["eNPS"]):
-            plt.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1, f'{val}%', ha='center')
-        plt.axhline(y=0, color='black', linestyle='-', linewidth=0.5)
-        plt.ylabel("eNPS (%)")
-        plt.title("Индекс лояльности (eNPS) по группам")
-        plt.tight_layout()
-        enps_file = "enps_chart.png"
-        plt.savefig(enps_file)
-        plt.close()
-        await message.answer_photo(open(enps_file, "rb"), caption="📈 Индекс лояльности eNPS")
-    
-    await message.answer("✅ Полный отчёт готов! В Excel есть лист «Рекомендации».")
+    await message.answer_document(document, caption="📊 Полный отчёт")
+    await message.answer("✅ Отчёт готов.")
 
-@dp.message(Command("endpoll"))
-async def endpoll_cmd(message: types.Message):
+@dp.message(Command("newpoll"))
+async def newpoll_cmd(message: types.Message):
     if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
         return
-    cursor.execute("UPDATE poll_status SET is_active=0")
+    cursor.execute("DELETE FROM responses")
+    cursor.execute("UPDATE poll_status SET is_active=1, start_date=?", (datetime.now().isoformat(),))
     conn.commit()
-    await message.answer("⏹️ Опрос завершён.")
+    await message.answer("✅ Новый опрос запущен. Старые данные очищены.")
 
 async def main():
     print("🌸 Бот запущен! Полная версия")
